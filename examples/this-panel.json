@@ -1,0 +1,241 @@
+{
+  "title": "How this panel works",
+  "groups": [
+    {
+      "id": "mod",
+      "label": "diagram-panel"
+    },
+    {
+      "id": "herdr",
+      "label": "Herdr"
+    }
+  ],
+  "nodes": [
+    {
+      "id": "you",
+      "label": "You",
+      "kind": "person"
+    },
+    {
+      "id": "agent",
+      "label": "Agent",
+      "sub": "in a terminal",
+      "kind": "external",
+      "note": "Claude Code, or any agent Herdr knows. It writes the diagram and answers the questions. It needs nothing installed: the first message holds the whole format."
+    },
+    {
+      "id": "file",
+      "label": "Diagram file",
+      "sub": "one per terminal",
+      "kind": "store",
+      "group": "herdr",
+      "file": "mods/diagram-panel/main.js:14",
+      "note": "JSON in Herdr's data folder, named after the agent's terminal. The name is how the panel knows who drew it, and so who should hear a question."
+    },
+    {
+      "id": "hc",
+      "label": "hc send",
+      "sub": "herdr-core",
+      "group": "herdr",
+      "note": "Types a message into the agent's terminal. It waits up to 60 seconds if there is an unfinished draft in the prompt, so it never types over you."
+    },
+    {
+      "id": "follow",
+      "label": "Watcher",
+      "group": "mod",
+      "file": "mods/diagram-panel/main.js:69-83",
+      "note": "Starts watching before it reads, so a write in between is not missed. If watching fails it tries again every 3 seconds."
+    },
+    {
+      "id": "parse",
+      "label": "Format check",
+      "group": "mod",
+      "file": "mods/diagram-panel/format.js:13-22",
+      "note": "Turns the text into a diagram, or into an error that says which box or arrow is wrong. The last good drawing stays up meanwhile."
+    },
+    {
+      "id": "layout",
+      "label": "Layout",
+      "group": "mod",
+      "strong": true,
+      "file": "mods/diagram-panel/layout.js:263",
+      "note": "Gives every box its place, once for down and once for right. It works in short slices, because Herdr cuts off script that runs long.",
+      "inside": {
+        "nodes": [
+          {
+            "id": "loops",
+            "label": "Find loops",
+            "file": "mods/diagram-panel/layout.js:44-66",
+            "note": "Arrows that close a loop are laid out backwards, then drawn the right way round."
+          },
+          {
+            "id": "rank",
+            "label": "Assign layers",
+            "note": "Each box goes one layer past the last box that points at it."
+          },
+          {
+            "id": "order",
+            "label": "Order each layer",
+            "file": "mods/diagram-panel/layout.js:117-138",
+            "note": "Boxes move next to what they are joined to. The order with the fewest crossings wins, a group's boxes stay together, and a long arrow keeps to one side."
+          },
+          {
+            "id": "settle",
+            "label": "Settle positions",
+            "strong": true,
+            "file": "mods/diagram-panel/layout.js:101-117",
+            "note": "Pushes everything right until the rules hold, then left, and takes the middle. Both answers follow the rules, so the middle does too: nothing can overlap."
+          },
+          {
+            "id": "route",
+            "label": "Route arrows",
+            "file": "mods/diagram-panel/layout.js:457-467",
+            "note": "One curve where there is room, with the label moved onto it."
+          }
+        ],
+        "edges": [
+          {
+            "from": "loops",
+            "to": "rank"
+          },
+          {
+            "from": "rank",
+            "to": "order",
+            "label": "layers"
+          },
+          {
+            "from": "order",
+            "to": "settle",
+            "label": "left to right"
+          },
+          {
+            "from": "settle",
+            "to": "route",
+            "label": "x and y"
+          }
+        ]
+      }
+    },
+    {
+      "id": "draw",
+      "label": "Drawing",
+      "group": "mod",
+      "file": "mods/diagram-panel/main.js:470",
+      "note": "Turns places into Herdr elements at the current zoom, and decides what is lit and what is faded."
+    },
+    {
+      "id": "ask",
+      "label": "Ask",
+      "group": "mod",
+      "file": "mods/diagram-panel/main.js:213-219",
+      "note": "Names the box, its code and the diagram in front of your question."
+    }
+  ],
+  "edges": [
+    {
+      "from": "agent",
+      "to": "file",
+      "label": "writes"
+    },
+    {
+      "from": "file",
+      "to": "follow",
+      "label": "changed"
+    },
+    {
+      "from": "follow",
+      "to": "parse"
+    },
+    {
+      "from": "parse",
+      "to": "layout",
+      "label": "diagram"
+    },
+    {
+      "from": "layout",
+      "to": "draw",
+      "label": "places"
+    },
+    {
+      "from": "draw",
+      "to": "you",
+      "label": "shows"
+    },
+    {
+      "from": "you",
+      "to": "ask",
+      "label": "question"
+    },
+    {
+      "from": "ask",
+      "to": "hc"
+    },
+    {
+      "from": "hc",
+      "to": "agent",
+      "label": "message"
+    }
+  ],
+  "flows": [
+    {
+      "title": "A diagram appears",
+      "steps": [
+        {
+          "from": "agent",
+          "to": "file",
+          "text": "The agent writes the whole diagram as one JSON file."
+        },
+        {
+          "from": "file",
+          "to": "follow",
+          "text": "The watcher wakes up and reads it."
+        },
+        {
+          "from": "follow",
+          "to": "parse",
+          "text": "A mistake stops here, with a message that names it."
+        },
+        {
+          "from": "parse",
+          "to": "layout",
+          "text": "Boxes and arrows get their places, both down and right."
+        },
+        {
+          "from": "layout",
+          "to": "draw",
+          "text": "The direction that shows bigger in the panel is used."
+        },
+        {
+          "from": "draw",
+          "to": "you",
+          "text": "Changed boxes carry a dot until you press Got it."
+        }
+      ]
+    },
+    {
+      "title": "You ask about a box",
+      "steps": [
+        {
+          "from": "you",
+          "to": "ask",
+          "text": "You click a box and type. An empty question means \"tell me more\"."
+        },
+        {
+          "from": "ask",
+          "to": "hc",
+          "text": "The box, its file and the diagram's title go in front of your words."
+        },
+        {
+          "from": "hc",
+          "to": "agent",
+          "text": "It arrives as if you had typed it."
+        },
+        {
+          "from": "agent",
+          "to": "file",
+          "text": "If the answer changes the picture, the agent updates the file and the panel redraws."
+        }
+      ]
+    }
+  ]
+}

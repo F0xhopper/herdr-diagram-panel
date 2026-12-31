@@ -34,6 +34,9 @@ function sound(diagram) {
 test("nothing overlaps", () => {
   sound(example);
   sound(orders);
+  const panel = parse(readFileSync(new URL("../examples/this-panel.json", import.meta.url), "utf8"));
+  sound(panel);
+  sound(panel.nodes.find((n) => n.inside).inside);
   sound(graph(["a"], []));
   sound(graph(["a", "b", "c"], []));
 });

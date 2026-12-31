@@ -3,10 +3,12 @@
 
 const MAX_NODES = 60;
 const MAX_EDGES = 150;
+const MAX_DEPTH = 4;
 export const KINDS = ["service", "store", "queue", "person", "external", "decision"];
 const isText = (v) => typeof v === "string" && v.trim() !== "";
 
-// The file's text as { title, nodes, edges }. Throws an Error whose message is
+// The file's text as { title, groups, nodes, edges, flows }. A box may hold a
+// diagram of its own in `inside`, of the same shape. Throws an Error whose message is
 // written for the person (and the agent) to fix the file by.
 export function parse(text) {
   let raw;
@@ -15,6 +17,10 @@ export function parse(text) {
   } catch {
     throw new Error("The file is not valid JSON");
   }
+  return level(raw, 1);
+}
+
+function level(raw, depth) {
   if (!Array.isArray(raw?.nodes) || raw.nodes.length === 0) throw new Error('"nodes" needs at least one box');
   if (raw.edges != null && !Array.isArray(raw.edges)) throw new Error('"edges" must be a list');
   if (raw.nodes.length > MAX_NODES) throw new Error(`${raw.nodes.length} boxes is too many (${MAX_NODES} at most)`);
@@ -40,7 +46,9 @@ export function parse(text) {
       kind: n.kind ?? "service",
       group: n.group ?? null,
       note: isText(n.note) ? n.note.trim() : "",
+      file: isText(n.file) ? place(n.file.trim()) : null,
       strong: n.strong === true,
+      inside: n.inside ? inner(n, depth) : null,
     };
   });
   const edges = (raw.edges ?? []).map((e, i) => {
@@ -62,10 +70,63 @@ export function parse(text) {
   return { title: isText(raw.title) ? raw.title.trim() : "Diagram", groups, nodes, edges, flows };
 }
 
+function inner(n, depth) {
+  const label = isText(n.label) ? n.label.trim() : n.id;
+  if (depth >= MAX_DEPTH) throw new Error(`"${label}" goes too deep (${MAX_DEPTH} levels at most)`);
+  try {
+    return { ...level(n.inside, depth + 1), title: label };
+  } catch (e) {
+    throw new Error(`Inside "${label}": ${e.message}`);
+  }
+}
+
+// "src/api.go:42" or "src/api.go:42-60" as { path, line, end, text }.
+export function place(text) {
+  const m = text.match(/^(.*?):(\d+)(?:-(\d+))?$/);
+  const line = m ? Number(m[2]) : null;
+  return { path: m ? m[1] : text, line, end: m ? Number(m[3] ?? m[2]) : null, text };
+}
+
+// Every box at every level, as [key, node]; the key is its ids from the top.
+export function everyBox(diagram, above = []) {
+  return diagram.nodes.flatMap((n) => {
+    const path = [...above, n.id];
+    return [[path.join("/"), n], ...(n.inside ? everyBox(n.inside, path) : [])];
+  });
+}
+
+// What is new, different or gone since `before`. Null when it is another
+// diagram altogether, or nothing changed.
+export function compare(before, after) {
+  const was = new Map(everyBox(before)), now = new Map(everyBox(after));
+  const kept = [...now.keys()].filter((k) => was.has(k));
+  if (kept.length < was.size / 2) return null;
+  const face = (n) => JSON.stringify([n.label, n.sub, n.kind, n.note, n.group]);
+  const added = [...now.keys()].filter((k) => !was.has(k));
+  const changed = kept.filter((k) => face(was.get(k)) !== face(now.get(k)));
+  const removed = [...was].filter(([k]) => !now.has(k)).map(([, n]) => n.label);
+  return added.length || changed.length || removed.length ? { added, changed, removed } : null;
+}
+
+// Every box that leads to `id` ("up") or that it leads to ("down"), following
+// the arrows all the way.
+export function trace(diagram, id, way) {
+  const [near, far] = way === "up" ? ["to", "from"] : ["from", "to"];
+  const found = new Set([id]);
+  for (const at of found) for (const e of diagram.edges) if (e[near] === at) found.add(e[far]);
+  return found;
+}
+
 // Sent when a box is asked about.
 export function askMessage(diagram, node, question) {
   const what = question.trim() || "Tell me more about this.";
-  return `About the "${node.label}" box (id: ${node.id}) in your diagram "${diagram.title}": ${what}`;
+  const code = node.file ? `, ${node.file.text}` : "";
+  return `About the "${node.label}" box (id: ${node.id}${code}) in your diagram "${diagram.title}": ${what}`;
+}
+
+// Sent by "Draw inside" on a box that has nothing inside yet.
+export function insideMessage(diagram, node, path) {
+  return `Go one level deeper: draw what is inside the "${node.label}" box (id: ${node.id}) of your diagram "${diagram.title}". Read its code first. Add it to that box in ${path} as "inside": an object with its own "nodes", "edges", "groups" and "flows", in the same format, and leave the rest of the file as it is.`;
 }
 
 // Sent when a flow's step is asked about.
@@ -80,7 +141,7 @@ export const SAMPLE = {
   groups: [{ id: "backend", label: "Backend" }],
   nodes: [
     { id: "user", label: "Shopper", kind: "person" },
-    { id: "api", label: "Checkout API", sub: "Go, 3 replicas", group: "backend", strong: true, note: "What it does, why it is there, what breaks if it is down." },
+    { id: "api", label: "Checkout API", sub: "Go, 3 replicas", group: "backend", strong: true, file: "services/checkout/main.go:42", note: "What it does, why it is there, what breaks if it is down.", inside: { nodes: [{ id: "handler", label: "Order handler", file: "services/checkout/order.go:18-60" }, { id: "outbox", label: "Outbox writer" }], edges: [{ from: "handler", to: "outbox" }] } },
     { id: "db", label: "Orders", sub: "Postgres", kind: "store", group: "backend" },
   ],
   edges: [{ from: "user", to: "api", label: "POST /orders" }, { from: "api", to: "db", label: "insert" }],
@@ -96,9 +157,11 @@ ${JSON.stringify(SAMPLE)}
 
 - Draw what is really there: read the code or the plan first, and use its real names.
 - "kind" is one of ${KINDS.join(", ")}; leave it out for a service. "sub" is a short second line (technology, size). "note" is two to four sentences shown when I click the box: its job, why it exists, its limits or how it fails.
+- "file" is the code behind the box, relative to the project, with its line or lines. I can open it from the box, and the panel flags files that are missing, so give it wherever there is code and never guess.
+- "inside" is a diagram of what is in a box, in the same format. Use it for depth on the boxes that matter, instead of crowding the top level.
 - "groups" are boundaries: a system, a network, a team. Use them where there is a real one.
 - "flows" are paths I step through one arrow at a time. Add the main path and the ones that matter, such as a failure or a cache miss. Each step needs an arrow between its two boxes; a reply may go against the arrow.
-- 8 to 20 boxes, short labels, "strong" on at most one box. The panel places everything itself.
+- 6 to 15 boxes a level, short labels, "strong" on at most one box. The panel places everything itself.
 
 When I ask about a box or a step in the panel, it arrives here as a message naming it. If the answer changes the picture, update the file.`;
 }

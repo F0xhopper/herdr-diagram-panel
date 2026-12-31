@@ -159,7 +159,108 @@ function crossings(rows) {
   return total;
 }
 
-export function layout(diagram, dir = "down") {
+// Which side of a group an item is on: -1, 1, or 0 inside it.
+function sideOf(it, id, ranks, frames) {
+  if (it.group === id) return 0;
+  if (it.group) return ranks.get(it.group) < ranks.get(id) ? -1 : 1;
+  const f = frames.get(id).items.find((o) => o.rank === it.rank);
+  return it.at < f.at ? -1 : 1;
+}
+
+// Gives as many layers in a row as it can the same place along a long arrow,
+// within the room its neighbours leave, so it runs straight.
+function straighten(path, rows, frames) {
+  const lanes = path.filter((it) => !it.node && !it.group);
+  const room = (it) => {
+    const row = rows[it.rank], p = row[it.at - 1], n = row[it.at + 1], half = it.cross / 2 + GAP / 2;
+    const end = !p ? -Infinity : p.group ? frames.get(p.group).R.c : p.c + p.cross / 2;
+    const start = !n ? Infinity : n.group ? frames.get(n.group).L.c : n.c - n.cross / 2;
+    return [Math.min(it.c, end + half), Math.max(it.c, start - half)];
+  };
+  let run = [], lo = -Infinity, hi = Infinity;
+  const close = () => {
+    if (!run.length) return;
+    const c = Math.max(lo, Math.min(hi, mean(run.map((it) => it.c))));
+    for (const it of run) it.c = c;
+  };
+  for (const it of lanes) {
+    const [a, b] = room(it);
+    if (run.length && (Math.max(lo, a) > Math.min(hi, b) || it.rank !== run.at(-1).rank + 1)) {
+      close();
+      run = [];
+      lo = -Infinity;
+      hi = Infinity;
+    }
+    run.push(it);
+    lo = Math.max(lo, a);
+    hi = Math.min(hi, b);
+  }
+  close();
+}
+
+// The price of arrows that go across a group they have no business in.
+function detours(links, frames, ranks) {
+  let total = 0;
+  for (const { path } of links)
+    for (let i = 1; i < path.length; i++)
+      for (const [id, f] of frames) {
+        const spans = (r) => r >= f.from && r <= f.to;
+        if (!spans(path[i - 1].rank) || !spans(path[i].rank)) continue;
+        const a = sideOf(path[i - 1], id, ranks, frames), b = sideOf(path[i], id, ranks, frames);
+        if (a && b && a !== b) total += 4;
+        else if (a !== b) total += 0.5;
+      }
+  return total;
+}
+
+// Moves one arrow at a time, as a whole, into the gap beside or between the
+// groups where it costs least, so a long arrow keeps to one side.
+function* reroute(rows, links, frames, ranks, least) {
+  const order = [...ranks.keys()].sort((x, y) => ranks.get(x) - ranks.get(y));
+  let tries = 200;
+  const long = links.map((l) => ({ l, lanes: l.path.filter((it) => !it.node && !it.group) }))
+    .filter((x) => x.lanes.length).sort((x, y) => y.lanes.length - x.lanes.length);
+  for (const { lanes } of long) {
+    const touched = lanes.map((it) => rows[it.rank]);
+    const put = (lists) => touched.forEach((row, i) => {
+      row.splice(0, row.length, ...lists[i]);
+      row.forEach((it, k) => (it.at = k));
+    });
+    let keep = touched.map((row) => [...row]);
+    for (let gap = 0; gap <= order.length; gap++)
+      for (const atEnd of [false, true]) {
+        if (tries-- <= 0) return;
+        yield;
+        put(lanes.map((lane) => {
+          const row = rows[lane.rank].filter((it) => it !== lane);
+          const isBefore = (it) => it.group && ranks.get(it.group) < gap;
+          const from = row.findLastIndex(isBefore) + 1;
+          let to = row.findIndex((it) => it.group && !isBefore(it));
+          if (to < 0) to = row.length;
+          row.splice(atEnd ? to : from, 0, lane);
+          return row;
+        }));
+        const now = crossings(rows) + detours(links, frames, ranks);
+        if (now < least - 0.01) {
+          least = now;
+          keep = touched.map((row) => [...row]);
+        }
+      }
+    put(keep);
+  }
+}
+
+export function layout(diagram, dir) {
+  const work = plan(diagram, dir);
+  for (;;) {
+    const { done, value } = work.next();
+    if (done) return value;
+  }
+}
+
+// The same, stopping at every `yield` so that a caller can spread the work out:
+// Herdr cuts off script that runs long without a break.
+export function* plan(diagram, dir = "down") {
   const down = dir === "down";
   const { nodes } = diagram;
   const edges = diagram.edges.filter((e) => e.from !== e.to);
@@ -230,25 +331,37 @@ export function layout(diagram, dir = "down") {
 
   let rows = [];
   for (const it of all) (rows[it.rank] ??= []).push(it);
-  let ranks = new Map([...frames.keys()].map((id, i) => [id, i]));
   const still = (row) => new Map(row.map((it, i) => [it, i]));
-  for (const row of rows) arrange(row, still(row), ranks);
+  const first = rows.map((row) => [...row]);
+  const number = () => rows.forEach((row) => row.forEach((it, i) => (it.at = i)));
 
-  // Order each layer by where its neighbours are; keep the best order seen.
-  let best = rows.map((r) => [...r]), least = crossings(rows);
-  for (let pass = 0; pass < 14 && least > 0; pass++) {
-    const side = pass % 2 ? "down" : "up";
-    for (const row of pass % 2 ? rows.toReversed() : rows)
-      arrange(row, new Map(row.map((it) => [it, it[side].length ? mean(it[side].map((o) => o.at)) : it.at])), ranks);
-    const now = crossings(rows);
-    if (now < least) {
-      least = now;
-      best = rows.map((r) => [...r]);
+  // Order each layer by where its neighbours are, starting with the groups one
+  // way round and then the other; keep the best order seen.
+  const ids = [...frames.keys()];
+  let best = null, least = Infinity, bestRanks = null;
+  for (const start of ids.length > 1 ? [ids, ids.toReversed()] : [ids]) {
+    let ranks = new Map(start.map((id, i) => [id, i]));
+    rows = first.map((row) => [...row]);
+    number();
+    for (const row of rows) arrange(row, still(row), ranks);
+    for (let pass = 0; pass < 14 && least > 0; pass++) {
+      yield;
+      const now = crossings(rows) + detours(links, frames, ranks);
+      if (now < least) {
+        least = now;
+        best = rows.map((row) => [...row]);
+        bestRanks = ranks;
+      }
+      const place = new Map([...frames].map(([id, f]) => [id, mean(f.items.map((it) => it.at / rows[it.rank].length))]));
+      ranks = new Map([...place.keys()].sort((x, y) => place.get(x) - place.get(y)).map((id, i) => [id, i]));
+      const side = pass % 2 ? "down" : "up";
+      for (const row of pass % 2 ? rows.toReversed() : rows)
+        arrange(row, new Map(row.map((it) => [it, it[side].length ? mean(it[side].map((o) => o.at)) : it.at])), ranks);
     }
-    const place = new Map([...frames].map(([id, f]) => [id, mean(f.items.map((it) => it.at / rows[it.rank].length))]));
-    ranks = new Map([...place.keys()].sort((x, y) => place.get(x) - place.get(y)).map((id, i) => [id, i]));
   }
   rows = best;
+  number();
+  yield* reroute(rows, links, frames, bestRanks, least);
 
   // Pull each layer over its neighbours, down the layers and back up.
   for (const it of all) it.c = 0;
@@ -259,13 +372,15 @@ export function layout(diagram, dir = "down") {
       const near = (it) => (pass > 5 ? [...it.up, ...it.down] : pass % 2 ? it.down : it.up);
       for (const [it, c] of row.map((it) => [it, pull(it, near(it))])) it.c = c;
       settle(rules, frames, pad);
+      yield;
     }
   }
+  for (const { path } of links) straighten(path, rows, frames);
 
   const edgesOf = [...frames.values()];
   const left = Math.min(...all.map((it) => it.c - it.cross / 2), ...edgesOf.map((f) => f.L.c));
   const cross = Math.max(...all.map((it) => it.c + it.cross / 2), ...edgesOf.map((f) => f.R.c)) - left;
-  const between = step === 2 ? 26 : 52;
+  const between = step === 2 ? 20 : 48;
   let main = 0;
   const top = down ? TITLE : FRAME;
   rows.forEach((row, rank) => {
@@ -290,38 +405,70 @@ export function layout(diagram, dir = "down") {
     const [x, y] = point(f.L.c - left, from), [x2, y2] = point(f.R.c - left, to);
     return { id: f.id, label: f.label, x, y, w: x2 - x, h: y2 - y };
   });
+  // Whether x..y across this layer is clear of labels, boxes and frame edges.
+  const clear = (rank, self, lo, hi) =>
+    rows[rank].every((it) => it === self || !(it.label || it.node) || it.c + it.cross / 2 < lo || it.c - it.cross / 2 > hi);
+  const inFrames = (rank, self, lo, hi) => edgesOf.every((f) => {
+    if (rank < f.from || rank > f.to) return true;
+    const L = f.L.c - left, R = f.R.c - left;
+    return self.group === f.id ? lo > L + 4 && hi < R - 4 : hi < L - 4 || lo > R + 4;
+  });
+  const routes = links.map(({ e, path }) => {
+    const a = path[0], b = path.at(-1);
+    const pair = back.has(e) || edges.some((o) => o.from === e.to && o.to === e.from);
+    const stops = [{ c: a.c, m: a.m + a.main / 2 }];
+    for (let i = 1; i < path.length - 1; i++) {
+      const lane = path[i];
+      // The layers between boxes exist for labels. An arrow need not bend there:
+      // it runs in one curve, and its label moves onto the curve.
+      if (step === 2 && lane.rank % 2 && !pair) {
+        const from = stops.at(-1), n = path[i + 1], to = { c: n.c, m: n.node ? n.m - n.main / 2 : n.start };
+        const c = curveAt(from, to, lane.m);
+        const lo = Math.min(lane.c, c), hi = Math.max(lane.c, c), half = lane.label ? lane.cross / 2 : 0;
+        if (clear(lane.rank, lane, lo - half - 8, hi + half + 8) && (!lane.label || inFrames(lane.rank, lane, c - half, c + half))) {
+          lane.c = c;
+          continue;
+        }
+      }
+      stops.push({ c: lane.c, m: lane.start });
+      if (lane.end > lane.start) stops.push({ c: lane.c, m: lane.end });
+    }
+    stops.push({ c: b.c, m: b.m - b.main / 2 });
+    const points = stops.map((p) => point(p.c, p.m));
+    if (back.has(e)) points.reverse();
+    const lane = path.find((it) => it.label);
+    return { from: e.from, to: e.to, points, label: lane ? { text: e.label, ...box(lane) } : null };
+  });
+  // A label that moved may stick out past the boxes.
+  const labels = routes.filter((e) => e.label).map((e) => e.label);
+  const far = Math.max(cross, ...labels.map((l) => (down ? l.x + l.w : l.y + l.h)));
   return {
     dir,
     groups,
-    w: down ? cross : main,
-    h: down ? main : cross,
+    w: down ? far : main,
+    h: down ? main : far,
     nodes: [...items.values()].map((it) => ({ ...it.node, lines: it.lines, ...box(it) })),
-    edges: links.map(({ e, path }) => {
-      const a = path[0], b = path.at(-1);
-      const pts = [point(a.c, a.m + a.main / 2)];
-      // Between boxes, an unlabelled arrow skips the layer kept for labels,
-      // unless that would take it over one or over its twin.
-      const pair = back.has(e) || edges.some((o) => o.from === e.to && o.to === e.from);
-      for (let i = 1; i < path.length - 1; i++) {
-        const lane = path[i], straight = (path[i - 1].c + path[i + 1].c) / 2;
-        const lo = Math.min(lane.c, straight) - 10, hi = Math.max(lane.c, straight) + 10;
-        const clear = rows[lane.rank].every((it) => !it.label || it === lane || it.c + it.cross / 2 < lo || it.c - it.cross / 2 > hi);
-        if (step === 2 && lane.rank % 2 && !lane.label && !pair && clear) continue;
-        pts.push(point(lane.c, lane.start));
-        if (lane.end > lane.start) pts.push(point(lane.c, lane.end));
-      }
-      pts.push(point(b.c, b.m - b.main / 2));
-      if (back.has(e)) pts.reverse();
-      const lane = path.find((it) => it.label);
-      return { from: e.from, to: e.to, points: pts, label: lane ? { text: e.label, ...box(lane) } : null };
-    }),
+    edges: routes,
   };
+}
+
+// Where the drawn curve between two stops is at `m` (see arrow() in main.js:
+// both handles sit halfway along).
+function curveAt(from, to, m) {
+  const want = (m - from.m) / (to.m - from.m);
+  let lo = 0, hi = 1;
+  for (let i = 0; i < 20; i++) {
+    const t = (lo + hi) / 2;
+    if (1.5 * t - 1.5 * t * t + t * t * t < want) lo = t;
+    else hi = t;
+  }
+  return from.c + (to.c - from.c) * (3 * lo * lo - 2 * lo * lo * lo);
 }
 
 // The scale that fits a drawing in a space, kept readable.
 export function fit(drawing, width, height, margin = 24) {
   const s = Math.min((width - margin * 2) / drawing.w, (height - margin * 2) / drawing.h);
-  return Math.max(0.5, Math.min(1.2, s));
+  return Math.max(0.6, Math.min(1.2, s));
 }
 
 // Down or right, whichever shows bigger in the space.
