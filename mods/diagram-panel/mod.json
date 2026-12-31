@@ -1,0 +1,12 @@
+{
+  "place": "none",
+  "title": "Diagram",
+  "palette": [
+    {
+      "title": "Diagram: open beside the chat",
+      "command": "pane.split",
+      "args": { "direction": "right", "mod": "diagram-panel" },
+      "words": "chart boxes arrows excalidraw"
+    }
+  ]
+}

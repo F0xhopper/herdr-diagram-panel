@@ -1,0 +1,52 @@
+{
+  "title": "Placing an order",
+  "groups": [
+    { "id": "edge", "label": "Edge" },
+    { "id": "core", "label": "Order system" },
+    { "id": "async", "label": "Background work" }
+  ],
+  "nodes": [
+    { "id": "shopper", "label": "Shopper", "kind": "person" },
+    { "id": "cdn", "label": "CDN", "sub": "static pages", "group": "edge", "note": "Serves the shop's pages. It never sees a checkout: those requests skip the cache." },
+    { "id": "gateway", "label": "API gateway", "sub": "auth, rate limits", "group": "edge", "note": "Checks the session and drops a client that sends more than 20 requests a second. If it is down, nothing can be bought, so it runs in two zones." },
+    { "id": "checkout", "label": "Checkout API", "sub": "Go, 3 replicas", "group": "core", "strong": true, "note": "Turns a cart into an order. It writes the order and an outbox row in one transaction, so an order can never exist without its event. Safe to retry: the idempotency key makes a second attempt return the first order." },
+    { "id": "stock", "label": "In stock?", "kind": "decision", "group": "core", "note": "Reserves the items for 10 minutes. A sold-out item ends the checkout before any money moves." },
+    { "id": "orders", "label": "Orders", "sub": "Postgres", "kind": "store", "group": "core", "note": "Orders, their lines, and the outbox. The only source of truth for whether an order exists." },
+    { "id": "cache", "label": "Stock counts", "sub": "Redis", "kind": "store", "group": "core", "note": "A fast copy of the counts. If it is lost, it is rebuilt from Postgres in about a minute." },
+    { "id": "stripe", "label": "Stripe", "sub": "card payments", "kind": "external", "note": "Takes the payment. Calls time out after 8 seconds, and a webhook settles the ones that were unclear." },
+    { "id": "events", "label": "order.placed", "sub": "Kafka", "kind": "queue", "group": "async", "note": "Read from the outbox, at least once. Every consumer has to cope with seeing an event twice." },
+    { "id": "email", "label": "Email worker", "group": "async", "note": "Sends the receipt. Retries three times, then parks the message for a person to look at." },
+    { "id": "ship", "label": "Shipping worker", "group": "async", "note": "Books the parcel with the warehouse." },
+    { "id": "warehouse", "label": "Warehouse", "kind": "external" }
+  ],
+  "edges": [
+    { "from": "shopper", "to": "cdn", "label": "pages" },
+    { "from": "shopper", "to": "gateway", "label": "POST /orders" },
+    { "from": "gateway", "to": "checkout" },
+    { "from": "checkout", "to": "stock", "label": "reserve" },
+    { "from": "stock", "to": "cache", "label": "decrement" },
+    { "from": "checkout", "to": "stripe", "label": "charge" },
+    { "from": "stock", "to": "orders", "label": "yes: insert" },
+    { "from": "orders", "to": "events", "label": "outbox" },
+    { "from": "events", "to": "email" },
+    { "from": "events", "to": "ship" },
+    { "from": "ship", "to": "warehouse", "label": "books" }
+  ],
+  "flows": [
+    { "title": "Happy path", "steps": [
+      { "from": "shopper", "to": "gateway", "text": "The cart is sent with an idempotency key made in the browser." },
+      { "from": "gateway", "to": "checkout", "text": "The session is valid, so the request goes through with the customer's id." },
+      { "from": "checkout", "to": "stock", "text": "Every item is reserved for 10 minutes." },
+      { "from": "checkout", "to": "stripe", "text": "The card is charged. This is the slowest step, about 900 ms." },
+      { "from": "stock", "to": "orders", "text": "The order and its outbox row are written in one transaction." },
+      { "from": "orders", "to": "events", "text": "The outbox row becomes an event. The shopper already has a reply." },
+      { "from": "events", "to": "email", "text": "The receipt goes out." },
+      { "from": "events", "to": "ship", "text": "The parcel is booked." }
+    ] },
+    { "title": "Sold out", "steps": [
+      { "from": "checkout", "to": "stock", "text": "A reservation is tried for every item." },
+      { "from": "stock", "to": "cache", "text": "The count would go below zero, so it is put back." },
+      { "from": "stock", "to": "checkout", "text": "The checkout stops with a 409. No money has moved." }
+    ] }
+  ]
+}

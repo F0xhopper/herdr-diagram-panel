@@ -1,0 +1,9 @@
+{
+  "name": "herdr-diagram-panel",
+  "private": true,
+  "description": "For Herdr: a clickable diagram beside the chat, drawn by the agent you are talking to.",
+  "type": "module",
+  "scripts": {
+    "test": "node --test"
+  }
+}

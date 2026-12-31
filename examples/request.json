@@ -1,0 +1,23 @@
+{
+  "title": "How a page request is served",
+  "nodes": [
+    { "id": "browser", "label": "Browser" },
+    { "id": "cdn", "label": "CDN cache", "note": "Serves the page if it was built in the last 60 seconds." },
+    { "id": "app", "label": "App server", "strong": true, "note": "Renders the page. Everything slow happens here." },
+    { "id": "auth", "label": "Session check", "note": "Reads the cookie and looks the session up in Redis." },
+    { "id": "redis", "label": "Redis" },
+    { "id": "db", "label": "Postgres", "note": "Orders and customers. One query per page after the join was added." },
+    { "id": "queue", "label": "Email queue" },
+    { "id": "worker", "label": "Worker", "note": "Sends the emails and retries three times." }
+  ],
+  "edges": [
+    { "from": "browser", "to": "cdn", "label": "GET /orders" },
+    { "from": "cdn", "to": "app", "label": "on a miss" },
+    { "from": "app", "to": "auth" },
+    { "from": "auth", "to": "redis", "label": "looks up" },
+    { "from": "app", "to": "db", "label": "reads" },
+    { "from": "app", "to": "queue", "label": "adds a job" },
+    { "from": "queue", "to": "worker" },
+    { "from": "worker", "to": "db", "label": "marks as sent" }
+  ]
+}
